@@ -4,10 +4,13 @@ An [Omarchy](https://omarchy.org) bar widget that pins your Wi-Fi to one access 
 
 If your network has several access points, NetworkManager regularly scans in the background for a better one: every
 five minutes on a good signal, more often on a weak one. Those scans can show up as lag spikes in game streaming
-(Moonlight) or calls. While a connection is locked to one access point, NetworkManager neither scans in the background
+(Moonlight) or calls ([measurements](#does-it-help)). While a connection is locked to one access point, NetworkManager neither scans in the background
 nor roams. This widget turns that lock on and off.
 
 <img src="docs/list.png" width="400" alt="The list of access points, with one pinned"> <img src="docs/programs.png" width="400" alt="The programs to pin for">
+
+**Does your stream stutter for several seconds, about every five minutes?** Background scans could be the cause, and
+pinning could be the fix. See [how to check](#is-this-your-problem).
 
 ## Features
 
@@ -18,6 +21,42 @@ nor roams. This widget turns that lock on and off.
 - **A way back.** If a pinned access point disappears, the panel offers to unpin it.
 
 It is separate from Omarchy's own network widget and changes nothing in it.
+
+## Does it help?
+
+It did on the laptop it was made on. Two 20-minute recordings during one Moonlight session, on the same access point
+(6 GHz, about -51 dBm), pinging the router five times a second:
+
+| | Pinned | Not pinned |
+|---|---|---|
+| Background scans | 0 | 3 |
+| Average ping | 3.8 ms | 5.7 ms |
+| Pings over 50 ms | 15 | 117 |
+| Pings over 100 ms | 0 | 49 |
+| Worst ping | 82 ms | 378 ms |
+| Pings sent | about 6,000 | about 6,000 |
+
+The scans came just over five minutes apart and took 17 seconds each. Nearly all of the extra lag fell inside them:
+
+| Not pinned | During scans | Rest of the time |
+|---|---|---|
+| Average ping | 48.7 ms | 3.8 ms |
+| Pings over 100 ms | 47 of 255 | 2 of 5,716 |
+
+The stream stuttered badly around the scans and felt smooth while pinned. The worst single ping came between scans, so
+pinning doesn't remove every spike.
+
+This is one run of each, on one laptop, Wi-Fi card (Qualcomm QCC2072, `ath12k`) and network. Other cards may scan
+faster or handle it better.
+
+### Is this your problem?
+
+Run this while you stream, without pinning, and leave it for 15 minutes:
+
+    iw event -t | grep --line-buffered scan | while read -r line; do echo "$(date +%T) $line"; done
+
+If your stutters come at the times it prints "scan started", pinning is worth a try. If they don't, the cause is
+something else and pinning is unlikely to help. Keep network panels closed meanwhile, as opening one can start a scan.
 
 ## Requirements
 
