@@ -60,7 +60,8 @@ something else and pinning is unlikely to help. Keep network panels closed meanw
 
 ## Requirements
 
-Omarchy with NetworkManager and wpa_supplicant (its default). Made and tested on Omarchy 4.6.2 with one Wi-Fi card, a
+Omarchy with NetworkManager and wpa_supplicant (its default). It uses `nmcli`, `busctl`, `iw`, `jq`, `hyprctl`, `flock`
+and `ps`, needs no root access, and makes no internet requests. Made and tested on Omarchy 4.6.2 with one Wi-Fi card, a
 Qualcomm QCC2072 (`ath12k`). NetworkManager notes that locking to an access point depends on the driver, so reports
 from other cards are welcome.
 
@@ -73,6 +74,8 @@ Plugins run unsandboxed inside the Omarchy shell, so look through the code first
 To remove it, unpin first (a pin is part of the network's saved settings and outlives the plugin), then:
 
     omarchy plugin remove fajt.ap-pin
+
+Your names and program list stay behind; see [Files it keeps](#files-it-keeps) to delete them.
 
 ## Use
 
