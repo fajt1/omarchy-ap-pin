@@ -29,7 +29,7 @@ from other cards are welcome.
 
 Plugins run unsandboxed inside the Omarchy shell, so look through the code first.
 
-    omarchy plugin add <this repo's URL> --enable
+    omarchy plugin add https://github.com/fajt1/omarchy-ap-pin.git --enable
 
 To remove it, unpin first (a pin is part of the network's saved settings and outlives the plugin), then:
 
