@@ -1,0 +1,673 @@
+#!/bin/bash
+
+# Shows, pins or unpins the Wi-Fi access point (BSSID) of the active connection.
+#
+# Locking a NetworkManager profile to one BSSID stops roaming *and* background
+# scanning (see 802-11-wireless.bssid in nm-settings-nmcli(5)). Background
+# scans are what cause the periodic latency spikes real-time streaming (e.g.
+# Moonlight) suffers from, so this trades roaming for a quiet radio.
+#
+# Output of `status` (tab separated, one record per line):
+#   ssid      <ssid of the active Wi-Fi profile>
+#   uuid      <uuid of the active Wi-Fi profile>
+#   current   <bssid in use>
+#   pinned    <bssid the profile is locked to, or empty>
+#   expires   <unix seconds the timed pin ends, or empty>
+#   app       <program the pin was made for, when there is one>
+#   ap        <bssid> <freq MHz> <channel> <signal 0-100> <* when in use>
+#   stranded  <uuid> <bssid> <ssid>     (only when no Wi-Fi connection is up)
+# BSSIDs are always lowercase.
+
+set -uo pipefail
+
+SELF=$(readlink -f "${BASH_SOURCE[0]}")
+UNIT=ap-pin-unpin
+STATE_DIR=${OMARCHY_AP_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/omarchy}
+STATE_FILE=$STATE_DIR/network-ap-pin
+APP_STATE_FILE=$STATE_DIR/network-ap-app-pin
+APPS_FILE=${OMARCHY_AP_APPS_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/network/ap-pin-apps}
+WAIT_FILE=${OMARCHY_AP_WAIT_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/network/ap-pin-wait}
+NAMES_FILE=${OMARCHY_AP_NAMES_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/network/ap-names.json}
+
+die() {
+  echo "Error: $*" >&2
+  exit 1
+}
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: ap-pin [status]
+       ap-pin pin <bssid> [--for <duration>]   duration: 90m, 3h, 1h30m, 1d, or minutes
+       ap-pin auto [--uuid <uuid>]             unpin (active profile, or the given one)
+       ap-pin sync                              end a timed pin whose time is up
+       ap-pin scan                              ask for a fresh scan (may cause a lag spike)
+       ap-pin apps                              list the programs to pin for, and open ones
+       ap-pin app add|remove <program>          pin while this program runs
+       ap-pin wait <seconds>                    how long after it closes to unpin (0 to 86400)
+       ap-pin watch                             pin or unpin if a listed program started or ended
+       ap-pin name <bssid> [<name>]             set a friendly name (empty removes it)
+EOF
+}
+
+# ---- programs to pin for ---------------------------------------------------
+
+# One program name per line; user-editable, so blanks and # comments are fine.
+read_apps() {
+  [[ -r $APPS_FILE ]] || return 0
+  sed -E 's/^[[:space:]]+|[[:space:]]+$//g; /^(#|$)/d' "$APPS_FILE" | cut -c1-64 | head -n 20
+}
+
+# Seconds a program may be gone before its pin ends. 30 unless set.
+read_wait() {
+  local wait=""
+  [[ -r $WAIT_FILE ]] && read -r wait <"$WAIT_FILE"
+  if valid_wait "$wait"; then echo "$((10#$wait))"; else echo 30; fi
+}
+
+valid_wait() {
+  [[ $1 =~ ^[0-9]{1,5}$ ]] && ((10#$1 <= 86400))
+}
+
+# Which of the listed programs run now, in list order. Matches the kernel's
+# process name, which it cuts to 15 characters. Zombies don't count.
+running_apps() {
+  local apps
+  apps=$(read_apps)
+  [[ -n $apps ]] || return 0
+  ps -u "$UID" -o stat=,comm= | apps="$apps" awk '
+    $1 !~ /^Z/ { sub(/^[^ ]+ +/, ""); seen[tolower($0)] = 1 }
+    END {
+      n = split(ENVIRON["apps"], app, "\n")
+      for (i = 1; i <= n; i++) if (tolower(substr(app[i], 1, 15)) in seen) print app[i]
+    }'
+}
+
+# A pin made for a program. An empty BSSID means the user has since pinned or
+# unpinned by hand: the pin is theirs, and is left alone until the program ends.
+app_name="" app_uuid="" app_bssid="" app_gone=""
+
+read_app_state() {
+  app_name="" app_uuid="" app_bssid="" app_gone=""
+  [[ -r $APP_STATE_FILE ]] || return 1
+  local key value
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      app) app_name=$value ;;
+      uuid) app_uuid=$value ;;
+      bssid) app_bssid=$value ;;
+      gone) app_gone=$value ;;
+    esac
+  done <"$APP_STATE_FILE"
+}
+
+write_app_state() {
+  printf 'app\t%s\nuuid\t%s\nbssid\t%s\ngone\t%s\n' "$1" "$2" "$3" "${4:-}" >"$APP_STATE_FILE.tmp" &&
+    mv "$APP_STATE_FILE.tmp" "$APP_STATE_FILE"
+}
+
+# Values read back from nmcli. LC_ALL=C because nmcli translates state words;
+# `-e no` so a ':' or '\' inside a value comes back verbatim.
+nm_get() {
+  LC_ALL=C nmcli -e no -g "$@" 2>/dev/null
+}
+
+lower() {
+  printf '%s' "${1,,}"
+}
+
+valid_bssid() {
+  [[ $1 =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]]
+}
+
+lock_state() {
+  mkdir -p "$STATE_DIR"
+  exec 9>"$STATE_FILE.lock"
+  flock -w 60 9 || die "another ap-pin is still running"
+}
+
+wifi_device() {
+  nm_get DEVICE,TYPE,STATE device status |
+    awk -F: '$2 == "wifi" && $3 == "connected" { print $1; exit }'
+}
+
+# The active profile on a device. UUID first, device last: neither contains ':'.
+active_uuid() {
+  nm_get UUID,DEVICE connection show --active | awk -F: -v dev="$1" '$2 == dev { print $1; exit }'
+}
+
+profile_get() {
+  nm_get "$2" connection show uuid "$1"
+}
+
+profile_active() {
+  nm_get UUID connection show --active | grep -qxF "$1"
+}
+
+# Every AP NetworkManager has cached for one SSID, as "bssid<TAB>freq<TAB>chan<TAB>signal<TAB>inuse".
+# --rescan no reads NetworkManager's cache: this command must never start a
+# scan itself, or it would cause the very hiccup it exists to prevent.
+# Terse output escapes ':' and '\' inside fields (BSSIDs are full of ':'), so
+# fields are split on unescaped ':' only. SSID is last and rejoined as-is.
+list_aps() {
+  local device=$1 ssid=$2
+  LC_ALL=C nmcli -t -f IN-USE,BSSID,FREQ,CHAN,SIGNAL,SSID device wifi list ifname "$device" --rescan no 2>/dev/null |
+    want="$ssid" awk '
+      BEGIN { want = ENVIRON["want"] }
+      {
+        line = $0
+        gsub(/\\\\/, "\002", line)
+        gsub(/\\:/, "\001", line)
+        n = split(line, f, ":")
+        name = f[6]
+        for (i = 7; i <= n; i++) name = name ":" f[i]
+        for (i = 1; i <= 6; i++) { gsub(/\001/, ":", f[i]); gsub(/\002/, "\\", f[i]) }
+        gsub(/\001/, ":", name); gsub(/\002/, "\\", name)
+        if (name != want || f[2] == "") next
+        freq = f[3]; sub(/[^0-9].*/, "", freq)
+        printf "%s\t%s\t%s\t%s\t%s\n", tolower(f[2]), freq, f[4], f[5], (f[1] == "*" ? "*" : "")
+      }'
+}
+
+current_bssid() {
+  local device=$1 aps=$2 bssid
+  bssid=$(awk -F'\t' '$5 == "*" { print $1; exit }' <<<"$aps")
+  if [[ -z $bssid ]] && command -v iw >/dev/null; then
+    bssid=$(iw dev "$device" link 2>/dev/null | awk '/^Connected to/ { print tolower($3); exit }')
+  fi
+  printf '%s' "$bssid"
+}
+
+# ---- timed-pin state -------------------------------------------------------
+
+state_uuid="" state_bssid="" state_expires=""
+
+read_state() {
+  state_uuid="" state_bssid="" state_expires=""
+  [[ -r $STATE_FILE ]] || return 1
+  local key value
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      uuid) state_uuid=$value ;;
+      bssid) state_bssid=$value ;;
+      expires) state_expires=$value ;;
+    esac
+  done <"$STATE_FILE"
+  [[ -n $state_uuid && -n $state_bssid && $state_expires =~ ^[0-9]+$ ]]
+}
+
+write_state() {
+  printf 'uuid\t%s\nbssid\t%s\nexpires\t%s\n' "$1" "$2" "$3" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+}
+
+cancel_timer() {
+  systemctl --user stop "$UNIT.timer" >/dev/null 2>&1 || true
+  systemctl --user reset-failed "$UNIT.timer" "$UNIT.service" >/dev/null 2>&1 || true
+}
+
+clear_state() {
+  rm -f "$STATE_FILE"
+  cancel_timer
+}
+
+# A wall-clock (OnCalendar) timer, so a machine that slept through the expiry
+# unpins as soon as it wakes. Transient: it does not survive a reboot, which is
+# why the shell also runs `sync` at startup.
+schedule_timer() {
+  local at=$1
+  cancel_timer
+  systemd-run --user --quiet --collect --unit="$UNIT" \
+    --on-calendar="$(date -d "@$at" '+%Y-%m-%d %H:%M:%S')" \
+    --timer-property=AccuracySec=1s \
+    -- /bin/bash "$SELF" sync >/dev/null 2>&1 ||
+    echo "Warning: could not schedule the systemd unpin timer; the shell will unpin when time is up." >&2
+}
+
+# 90m, 3h, 1h30m, 2d, or a bare number of minutes -> seconds.
+parse_duration() {
+  local s=${1,,} d h m
+  if [[ $s =~ ^[0-9]+$ ]]; then
+    ((10#$s > 0)) || return 1
+    echo $((10#$s * 60))
+    return
+  fi
+  [[ -n $s && $s =~ ^([0-9]+d)?([0-9]+h)?([0-9]+m)?$ ]] || return 1
+  d=${BASH_REMATCH[1]%d} h=${BASH_REMATCH[2]%h} m=${BASH_REMATCH[3]%m}
+  local total=$((10#${d:-0} * 86400 + 10#${h:-0} * 3600 + 10#${m:-0} * 60))
+  ((total > 0)) || return 1
+  echo "$total"
+}
+
+notify() {
+  if command -v omarchy-notification-send >/dev/null; then
+    omarchy-notification-send -g 󰤨 "$1" "$2" >/dev/null 2>&1 || true
+  elif command -v notify-send >/dev/null; then
+    notify-send "$1" "$2" >/dev/null 2>&1 || true
+  fi
+}
+
+display_name() {
+  local bssid=$1 name=""
+  if [[ -r $NAMES_FILE ]] && command -v jq >/dev/null; then
+    name=$(jq -r --arg b "$bssid" '.[$b] // empty' "$NAMES_FILE" 2>/dev/null)
+  fi
+  printf '%s' "${name:-$bssid}"
+}
+
+# When NetworkManager last finished a scan, in ms since boot.
+last_scan() {
+  local path
+  path=$(busctl --system call org.freedesktop.NetworkManager /org/freedesktop/NetworkManager \
+    org.freedesktop.NetworkManager GetDeviceByIpIface s "$1" 2>/dev/null | cut -d'"' -f2)
+  [[ -n $path ]] || return 1
+  busctl --system get-property org.freedesktop.NetworkManager "$path" \
+    org.freedesktop.NetworkManager.Device.Wireless LastScan 2>/dev/null | awk '$2 > 0 { print $2; ok = 1 } END { exit !ok }'
+}
+
+# Reconnecting takes under a second right after a scan. Without one, the radio
+# scans while offline, for 10 to 20 seconds. So scan first, still connected,
+# and wait for it to finish: about 17 seconds on an ath12k card. Only ever a
+# speed-up, so it gives up quietly.
+scan_before_reconnect() {
+  local device=$1 before uptime tries
+  [[ -n $device ]] || return 0
+  before=$(last_scan "$device") || return 0
+  read -r uptime _ </proc/uptime
+  ((${uptime/./}0 - before > 3000)) || return 0
+  LC_ALL=C nmcli device wifi rescan ifname "$device" >/dev/null 2>&1 || true
+  for ((tries = 0; tries < 125; tries++)); do
+    [[ $(last_scan "$device") == "$before" ]] || return 0
+    sleep 0.2
+  done
+}
+
+# Writes the profile's BSSID lock (and band), then reassociates. A lock only
+# takes effect on (re)activation.
+apply_lock() {
+  local uuid=$1 bssid=$2 band=$3 device=$4
+  LC_ALL=C nmcli connection modify uuid "$uuid" 802-11-wireless.bssid "$bssid" 802-11-wireless.band "$band" >/dev/null 2>&1 || return 2
+  if [[ -n $device ]]; then
+    LC_ALL=C nmcli connection up uuid "$uuid" ifname "$device" >/dev/null 2>&1
+  else
+    LC_ALL=C nmcli connection up uuid "$uuid" >/dev/null 2>&1
+  fi
+}
+
+# ---- commands --------------------------------------------------------------
+
+cmd_status() {
+  local device uuid ssid aps current pinned expires=""
+
+  device=$(wifi_device)
+  if [[ -z $device ]]; then
+    print_stranded
+    return 0
+  fi
+  uuid=$(active_uuid "$device")
+  [[ -n $uuid ]] || return 0
+
+  ssid=$(profile_get "$uuid" 802-11-wireless.ssid)
+  pinned=$(lower "$(profile_get "$uuid" 802-11-wireless.bssid)")
+  aps=$(list_aps "$device" "$ssid")
+  current=$(current_bssid "$device" "$aps")
+  if read_state && [[ $state_uuid == "$uuid" && $state_bssid == "$pinned" ]]; then
+    expires=$state_expires
+  fi
+
+  printf 'ssid\t%s\n' "$ssid"
+  printf 'uuid\t%s\n' "$uuid"
+  printf 'current\t%s\n' "$current"
+  printf 'pinned\t%s\n' "$pinned"
+  printf 'expires\t%s\n' "$expires"
+  if read_app_state && [[ -n $app_bssid && $app_uuid == "$uuid" && $app_bssid == "$pinned" ]]; then
+    printf 'app\t%s\n' "$app_name"
+  fi
+  if [[ -n $aps ]]; then
+    while IFS= read -r line; do printf 'ap\t%s\n' "$line"; done <<<"$aps"
+  fi
+}
+
+# With no Wi-Fi up, a pin to an AP that has gone away is the likely reason.
+# List every Wi-Fi profile still locked to a BSSID so the panel can offer a way out.
+print_stranded() {
+  local uuid type bssid
+  [[ $(LC_ALL=C nmcli radio wifi 2>/dev/null) == enabled ]] || return 0
+  while IFS=: read -r uuid type; do
+    [[ $type == "802-11-wireless" ]] || continue
+    bssid=$(lower "$(profile_get "$uuid" 802-11-wireless.bssid)")
+    [[ -n $bssid ]] || continue
+    printf 'stranded\t%s\t%s\t%s\n' "$uuid" "$bssid" "$(profile_get "$uuid" 802-11-wireless.ssid)"
+  done < <(nm_get UUID,TYPE connection show)
+}
+
+cmd_pin() {
+  local bssid="" duration="" seconds="" device uuid ssid aps prev_bssid prev_band expires
+
+  while (($#)); do
+    case "$1" in
+      --for)
+        [[ $# -ge 2 ]] || die "--for needs a duration"
+        duration=$2
+        shift 2
+        ;;
+      --for=*)
+        duration=${1#--for=}
+        shift
+        ;;
+      -*) usage; exit 1 ;;
+      *)
+        [[ -z $bssid ]] || { usage; exit 1; }
+        bssid=$(lower "$1")
+        shift
+        ;;
+    esac
+  done
+  valid_bssid "$bssid" || die "'$bssid' is not a BSSID (expected aa:bb:cc:dd:ee:ff)"
+  if [[ -n $duration ]]; then
+    seconds=$(parse_duration "$duration") || die "invalid duration '$duration' (try 90m, 3h or 1h30m)"
+  fi
+
+  lock_state
+
+  device=$(wifi_device)
+  [[ -n $device ]] || die "no connected Wi-Fi device"
+  uuid=$(active_uuid "$device")
+  [[ -n $uuid ]] || die "no active Wi-Fi connection profile"
+
+  prev_bssid=$(lower "$(profile_get "$uuid" 802-11-wireless.bssid)")
+  prev_band=$(profile_get "$uuid" 802-11-wireless.band)
+
+  # Re-pinning the AP already locked (to change or extend its timer) needs no
+  # reconnect. Anything else must be an AP this network is actually seen on.
+  if [[ $bssid != "$prev_bssid" || -n $prev_band ]]; then
+    ssid=$(profile_get "$uuid" 802-11-wireless.ssid)
+    aps=$(list_aps "$device" "$ssid")
+    awk -F'\t' -v b="$bssid" '$1 == b { found = 1 } END { exit !found }' <<<"$aps" ||
+      die "$bssid is not an access point of this network in range"
+
+    scan_before_reconnect "$device"
+    # The AP's frequency already decides the band; a band pin left in place
+    # could only disagree with it, so it is cleared.
+    if ! apply_lock "$uuid" "$bssid" "" "$device"; then
+      apply_lock "$uuid" "$prev_bssid" "$prev_band" "$device" || true
+      die "could not connect to $bssid; restored the previous setting"
+    fi
+  fi
+
+  # A timed pin on another network is about to lose its timer; end it now, or
+  # that network would stay locked for good.
+  if read_state && [[ $state_uuid != "$uuid" ]]; then release_lock "$state_uuid" "$state_bssid" ||
+    echo "Warning: could not end the timed pin on another network." >&2; fi
+
+  # The user took over: a program's pin on this network is now theirs, and one
+  # on another network ends.
+  if read_app_state && [[ -n $app_bssid ]]; then
+    if [[ $app_uuid != "$uuid" ]]; then release_lock "$app_uuid" "$app_bssid" ||
+      echo "Warning: could not end the pin on another network." >&2; fi
+    write_app_state "$app_name" "$uuid" ""
+  fi
+
+  if [[ -n $seconds ]]; then
+    expires=$(($(date +%s) + seconds))
+    write_state "$uuid" "$bssid" "$expires"
+    schedule_timer "$expires"
+  else
+    clear_state
+  fi
+}
+
+cmd_auto() {
+  local uuid="" device="" bssid app
+  while (($#)); do
+    case "$1" in
+      --uuid)
+        [[ $# -ge 2 ]] || die "--uuid needs a value"
+        uuid=$2
+        shift 2
+        ;;
+      *) usage; exit 1 ;;
+    esac
+  done
+
+  lock_state
+
+  if [[ -z $uuid ]]; then
+    device=$(wifi_device)
+    [[ -n $device ]] || die "no connected Wi-Fi device"
+    uuid=$(active_uuid "$device")
+    [[ -n $uuid ]] || die "no active Wi-Fi connection profile"
+  fi
+
+  bssid=$(profile_get "$uuid" 802-11-wireless.bssid)
+  if [[ -n $bssid ]]; then
+    LC_ALL=C nmcli connection modify uuid "$uuid" 802-11-wireless.bssid "" >/dev/null 2>&1 ||
+      die "could not clear the access point lock"
+    # Reconnect so roaming and background scanning come back now, not at the
+    # next reconnect. For a stranded profile this is also how it gets back online;
+    # if its network is out of range that fails, which is fine.
+    if [[ -n $device ]] || profile_active "$uuid" || [[ -z $(wifi_device) ]]; then
+      scan_before_reconnect "$(wifi_device)"
+      LC_ALL=C nmcli connection up uuid "$uuid" >/dev/null 2>&1 || true
+    fi
+  fi
+
+  if read_state && [[ $state_uuid == "$uuid" ]]; then clear_state; fi
+  if [[ ! -e $STATE_FILE ]]; then cancel_timer; fi
+
+  # Unpinned by hand, so don't pin again while the program keeps running.
+  if ! read_app_state || [[ -z $app_bssid || $app_uuid == "$uuid" ]]; then
+    app=$(running_apps | head -n 1)
+    if [[ -n $app ]]; then write_app_state "$app" "$uuid" ""; else rm -f "$APP_STATE_FILE"; fi
+  fi
+}
+
+# Clears a profile's lock if it still is the given BSSID.
+# Fails, leaving things as they are, when NetworkManager won't cooperate.
+# Sets `released` when there was a lock to clear.
+released=""
+release_lock() {
+  local uuid=$1 bssid=$2 current rc
+  released=""
+  current=$(profile_get "$uuid" 802-11-wireless.bssid)
+  rc=$?
+  ((rc == 10)) && return 0 # the profile is gone, and the lock with it
+  ((rc == 0)) || return 1
+  [[ $(lower "$current") == "$bssid" ]] || return 0
+  LC_ALL=C nmcli connection modify uuid "$uuid" 802-11-wireless.bssid "" >/dev/null 2>&1 || return 1
+  released=1
+}
+
+# Safe to run any number of times, from the systemd timer, the shell's own
+# timer or at login: it only acts once the time is up, and only undoes the
+# lock it set.
+cmd_sync() {
+  local now app
+  lock_state
+  read_state || { rm -f "$STATE_FILE"; return 0; }
+
+  now=$(date +%s)
+  if ((state_expires > now)); then
+    systemctl --user is-active --quiet "$UNIT.timer" 2>/dev/null || schedule_timer "$state_expires"
+    return 0
+  fi
+
+  # A listed program is still running: keep the pin for it rather than drop
+  # Wi-Fi under it. It then ends with the program.
+  app=$(running_apps | head -n 1)
+  if [[ -n $app ]] && profile_active "$state_uuid" &&
+    [[ $(lower "$(profile_get "$state_uuid" 802-11-wireless.bssid)") == "$state_bssid" ]]; then
+    write_app_state "$app" "$state_uuid" "$state_bssid"
+    rm -f "$STATE_FILE"
+    return 0
+  fi
+
+  # Keep the state on failure, so the next sync tries again.
+  release_lock "$state_uuid" "$state_bssid" || die "could not clear the access point lock; will retry"
+  rm -f "$STATE_FILE"
+  if [[ -n $released ]]; then
+    if profile_active "$state_uuid"; then
+      scan_before_reconnect "$(wifi_device)"
+      LC_ALL=C nmcli connection up uuid "$state_uuid" >/dev/null 2>&1 || true
+    fi
+    notify "Wi-Fi unpinned" "No longer pinned to $(display_name "$state_bssid"); roaming is back on."
+  fi
+}
+
+# The one command that does scan. Results reach the cache a few seconds later.
+# NetworkManager refuses scans in quick succession, which is fine.
+cmd_scan() {
+  local device
+  device=$(wifi_device)
+  [[ -n $device ]] || return 0
+  LC_ALL=C nmcli device wifi rescan ifname "$device" >/dev/null 2>&1 || true
+}
+
+# Run every few seconds by the shell while programs are listed. Prints
+# "changed" when it pinned or unpinned, "held" while it has a program to follow.
+cmd_watch() {
+  local app device uuid pinned band aps bssid now
+  app=$(running_apps | head -n 1)
+  [[ -n $app || -e $APP_STATE_FILE ]] || return 0
+  lock_state
+
+  if [[ -n $app ]]; then
+    if read_app_state; then
+      if [[ -n $app_gone || $app_name != "$app" ]]; then write_app_state "$app" "$app_uuid" "$app_bssid"; fi
+      echo held
+      return 0
+    fi
+    device=$(wifi_device)
+    [[ -n $device ]] || return 0
+    uuid=$(active_uuid "$device")
+    [[ -n $uuid ]] || return 0
+    pinned=$(profile_get "$uuid" 802-11-wireless.bssid) || return 0
+    [[ -z $pinned ]] || return 0 # already pinned by the user
+    band=$(profile_get "$uuid" 802-11-wireless.band)
+    aps=$(list_aps "$device" "$(profile_get "$uuid" 802-11-wireless.ssid)")
+    bssid=$(current_bssid "$device" "$aps")
+    valid_bssid "$bssid" || return 0
+
+    scan_before_reconnect "$device"
+    [[ -n $(running_apps) ]] || return 0 # closed again meanwhile
+    # Saved first, so an interruption can't leave a lock nobody ends.
+    write_app_state "$app" "$uuid" "$bssid"
+    if apply_lock "$uuid" "$bssid" "$band" "$device"; then
+      notify "Wi-Fi pinned" "$app is running: pinned to $(display_name "$bssid")."
+    else
+      apply_lock "$uuid" "" "$band" "$device" || true
+      write_app_state "$app" "$uuid" "" # don't keep trying, each try drops Wi-Fi
+      notify "Wi-Fi not pinned" "$app is running, but connecting to $(display_name "$bssid") failed."
+    fi
+    printf 'changed\nheld\n'
+    return 0
+  fi
+
+  read_app_state || return 0
+  now=$(date +%s)
+  # A program that restarts shouldn't cost two reconnects.
+  if [[ ! $app_gone =~ ^[0-9]+$ ]]; then
+    write_app_state "$app_name" "$app_uuid" "$app_bssid" "$now"
+    app_gone=$now
+  fi
+  if ((now - app_gone < $(read_wait))); then
+    echo held
+    return 0
+  fi
+
+  released=""
+  if [[ -n $app_bssid ]]; then
+    release_lock "$app_uuid" "$app_bssid" || { echo held; die "could not clear the access point lock; will retry"; }
+  fi
+  rm -f "$APP_STATE_FILE"
+  if [[ -n $released ]]; then
+    if profile_active "$app_uuid"; then
+      scan_before_reconnect "$(wifi_device)"
+      LC_ALL=C nmcli connection up uuid "$app_uuid" >/dev/null 2>&1 || true
+    fi
+    notify "Wi-Fi unpinned" "$app_name has closed; roaming is back on."
+  fi
+  echo changed
+}
+
+# wait <seconds>, app <name> <1 when running>, then open <name> for programs with a window.
+cmd_apps() {
+  local running apps pid name
+  printf 'wait\t%s\n' "$(read_wait)"
+  apps=$(read_apps)
+  running=$(running_apps)
+  if [[ -n $apps ]]; then
+    while IFS= read -r name; do
+      printf 'app\t%s\t%s\n' "$name" "$(grep -qxF -- "$name" <<<"$running" && echo 1)"
+    done <<<"$apps"
+  fi
+  command -v hyprctl >/dev/null && command -v jq >/dev/null || return 0
+  hyprctl clients -j 2>/dev/null | jq -r '.[].pid | select(. > 0)' 2>/dev/null | sort -u | while read -r pid; do
+    ps -o comm= -p "$pid"
+  done | sort -fu | while IFS= read -r name; do
+    grep -qixF -- "$name" <<<"$apps" || printf 'open\t%s\n' "$name"
+  done
+}
+
+cmd_app() {
+  local action=${1:-} name=${2:-} apps
+  [[ $# == 2 && ($action == add || $action == remove) ]] || { usage; exit 1; }
+  name=${name##*/}
+  name=$(tr -d '[:cntrl:]' <<<"$name" | sed -E 's/^[[:space:]]+|[[:space:]]+$//g')
+  [[ -n $name && $name != "#"* && ${#name} -le 64 ]] || die "'$name' is not a program name"
+
+  mkdir -p "$(dirname "$APPS_FILE")"
+  exec 8>"$APPS_FILE.lock"
+  flock -w 10 8 || die "the program list is locked"
+  apps=$(cat "$APPS_FILE" 2>/dev/null)
+  if [[ $action == add ]]; then
+    if read_apps | grep -qixF -- "$name"; then return 0; fi
+    (($(read_apps | wc -l) < 20)) || die "the program list is full"
+    apps+=${apps:+$'\n'}$name
+  else
+    apps=$(name="$name" awk '{ line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) } tolower(line) != tolower(ENVIRON["name"])' <<<"$apps")
+  fi
+  printf '%s' "${apps:+$apps$'\n'}" >"$APPS_FILE.tmp" && mv "$APPS_FILE.tmp" "$APPS_FILE"
+}
+
+cmd_wait() {
+  [[ $# == 1 ]] || { usage; exit 1; }
+  valid_wait "$1" || die "'$1' is not a number of seconds from 0 to 86400"
+  mkdir -p "$(dirname "$WAIT_FILE")"
+  echo "$((10#$1))" >"$WAIT_FILE.tmp" && mv "$WAIT_FILE.tmp" "$WAIT_FILE"
+}
+
+cmd_name() {
+  local bssid name tmp
+  (($# >= 1 && $# <= 2)) || { usage; exit 1; }
+  bssid=$(lower "$1")
+  name=${2:-}
+  valid_bssid "$bssid" || die "'$1' is not a BSSID"
+  command -v jq >/dev/null || die "jq is required"
+
+  mkdir -p "$(dirname "$NAMES_FILE")"
+  exec 8>"$NAMES_FILE.lock"
+  flock -w 10 8 || die "names file is locked"
+
+  tmp=$(mktemp "$NAMES_FILE.XXXXXX") || die "cannot write $NAMES_FILE"
+  {
+    if [[ -s $NAMES_FILE ]]; then cat "$NAMES_FILE"; else echo '{}'; fi
+  } | jq --arg b "$bssid" --arg n "$name" '
+      (if type == "object" then . else {} end)
+      | if ($n | gsub("^\\s+|\\s+$"; "")) == "" then del(.[$b]) else .[$b] = ($n | gsub("^\\s+|\\s+$"; "")) end
+    ' >"$tmp" || { rm -f "$tmp"; die "could not update $NAMES_FILE"; }
+  mv "$tmp" "$NAMES_FILE"
+}
+
+case "${1:-status}" in
+  status) shift || true; cmd_status ;;
+  pin) shift; cmd_pin "$@" ;;
+  auto) shift; cmd_auto "$@" ;;
+  sync) cmd_sync ;;
+  scan) cmd_scan ;;
+  watch) cmd_watch ;;
+  apps) cmd_apps ;;
+  app) shift; cmd_app "$@" ;;
+  wait) shift; cmd_wait "$@" ;;
+  name) shift; cmd_name "$@" ;;
+  -h | --help | help) usage ;;
+  *) usage; exit 1 ;;
+esac
