@@ -359,6 +359,53 @@ bash "$SCRIPT" wait 45; watch >/dev/null
 check "a changed wait counts at once" '[[ -z $(lock) ]]'
 rm "$OMARCHY_AP_WAIT_FILE"
 
+# --- the state can't be saved: no pin without a record of when it ends -------
+S=$OMARCHY_AP_STATE_DIR
+band() { cat "$FAKE/profiles/$U/802-11-wireless.band"; }
+readonly_state() { mkdir -p "$S"; chmod 500 "$S"; }
+leftovers() { find "$WORK/state" "$WORK/config" -name '*.??????' 2>/dev/null; }
+
+reset; run ""; readonly_state
+bash "$SCRIPT" pin aa:bb:cc:00:00:02 --for 1h 2>/dev/null; rc=$?
+check "a timed pin that can't be saved is not made" '[[ $rc != 0 && -z $(lock) && $(band) == a && $(ups) == 0 ]]'
+chmod 700 "$S"; bash "$SCRIPT" pin aa:bb:cc:00:00:01; n=$(ups); chmod 500 "$S"
+bash "$SCRIPT" pin aa:bb:cc:00:00:01 --for 1h 2>/dev/null; rc=$?
+check "a timer that can't be saved is reported, and the pin kept" '[[ $rc != 0 && $(lock) == aa:bb:cc:00:00:01 && $(ups) == "$n" ]]'
+chmod 700 "$S"
+
+reset; run moonlight; readonly_state; out=$(watch 2>/dev/null)
+check "a program's pin that can't be saved is not made" '[[ $out != *changed* && -z $(lock) && $(ups) == 0 ]]' "$out"
+check "nor does it scan every few seconds" '! grep -q "wifi rescan" "$FAKE/log"'
+chmod 700 "$S"; watch >/dev/null; run ""; chmod 500 "$S"; watch >/dev/null 2>&1
+check "a program's pin ends even if the time it closed can't be saved" '[[ -z $(lock) ]]'
+chmod 700 "$S"
+
+reset; bash "$SCRIPT" pin aa:bb:cc:00:00:01 --for 2h; old=$(cat "$state")
+touch "$FAKE/fail-up-aa:bb:cc:00:00:03"
+bash "$SCRIPT" pin aa:bb:cc:00:00:03 --for 1h 2>/dev/null
+check "a failed pin gives the timed one before it its record back" '[[ $(lock) == aa:bb:cc:00:00:01 && $(cat "$state") == "$old" ]]'
+reset; touch "$FAKE/fail-up-aa:bb:cc:00:00:03"
+bash "$SCRIPT" pin aa:bb:cc:00:00:03 --for 1h 2>/dev/null
+check "a failed timed pin leaves no record" '[[ -z $(lock) && ! -e $state ]]'
+
+reset; printf 'uuid\t%s\nbssid\t%s\nexpires\t%s\n' other aa:bb:cc:00:00:09 9999999999 | { mkdir -p "$S"; cat >"$state"; }
+mkdir -p "$FAKE/profiles/other"; printf 'aa:bb:cc:00:00:09' >"$FAKE/profiles/other/802-11-wireless.bssid"
+touch "$FAKE/fail-modify"; bash "$SCRIPT" pin aa:bb:cc:00:00:01 --for 1h 2>/dev/null; rc=$?
+check "a timed pin elsewhere that can't be ended keeps its record" '[[ $rc != 0 && -z $(lock) ]] && grep -q other "$state"'
+
+# --- planted symlinks are never written through ------------------------------
+reset; run ""; rm -rf "$WORK/config"; mkdir -p "$S" "$WORK/config"; echo precious >"$WORK/victim"
+for f in "$state" "$appstate" "$OMARCHY_AP_APPS_FILE" "$OMARCHY_AP_WAIT_FILE" "$OMARCHY_AP_NAMES_FILE"; do
+  for end in .tmp .lock; do ln -s "$WORK/victim" "$f$end"; done
+done
+ln -s "$WORK/victim" "$OMARCHY_AP_WAIT_FILE"; ln -s "$WORK/victim" "$state"
+bash "$SCRIPT" app add moonlight; bash "$SCRIPT" wait 45; bash "$SCRIPT" name aa:bb:cc:00:00:01 Desk
+bash "$SCRIPT" pin aa:bb:cc:00:00:01 --for 1h; bash "$SCRIPT" auto; run moonlight; watch >/dev/null
+check "everything still works" '[[ $(lock) == aa:bb:cc:00:00:01 && $(cat "$OMARCHY_AP_WAIT_FILE") == 45 && $(jq -r ".[]" "$OMARCHY_AP_NAMES_FILE") == Desk ]]'
+check "and the file they point to is untouched" '[[ $(cat "$WORK/victim") == precious ]]'
+check "no temporary files are left behind" '[[ -z $(leftovers) ]]' "$(leftovers)"
+run ""; rm -rf "$WORK/config"
+
 # --- names ------------------------------------------------------------------
 reset
 bash "$SCRIPT" name AA:BB:CC:00:00:01 "  Living room 5G "

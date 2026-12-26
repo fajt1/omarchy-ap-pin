@@ -49,6 +49,17 @@ Usage: ap-pin [status]
 EOF
 }
 
+# Replaces a file with stdin, whole or not at all. The temporary file gets an
+# unpredictable name and is created exclusively, and -T replaces a symlink
+# rather than following it.
+replace_file() {
+  local tmp
+  mkdir -p "$(dirname "$1")" && tmp=$(mktemp "$1.XXXXXX") || return 1
+  if cat >"$tmp" && mv -fT -- "$tmp" "$1"; then return 0; fi
+  rm -f -- "$tmp"
+  return 1
+}
+
 # ---- programs to pin for ---------------------------------------------------
 
 # One program name per line; user-editable, so blanks and # comments are fine.
@@ -101,8 +112,7 @@ read_app_state() {
 }
 
 write_app_state() {
-  printf 'app\t%s\nuuid\t%s\nbssid\t%s\ngone\t%s\n' "$1" "$2" "$3" "${4:-}" >"$APP_STATE_FILE.tmp" &&
-    mv "$APP_STATE_FILE.tmp" "$APP_STATE_FILE"
+  printf 'app\t%s\nuuid\t%s\nbssid\t%s\ngone\t%s\n' "$1" "$2" "$3" "${4:-}" | replace_file "$APP_STATE_FILE"
 }
 
 # Values read back from nmcli. LC_ALL=C because nmcli translates state words;
@@ -119,9 +129,9 @@ valid_bssid() {
   [[ $1 =~ ^[0-9a-f]{2}(:[0-9a-f]{2}){5}$ ]]
 }
 
+# Locks the directory itself, opened for reading, so no lock file is written.
 lock_state() {
-  mkdir -p "$STATE_DIR"
-  exec 9>"$STATE_FILE.lock"
+  mkdir -p "$STATE_DIR" && exec 9<"$STATE_DIR" || die "cannot open $STATE_DIR"
   flock -w 60 9 || die "another ap-pin is still running"
 }
 
@@ -196,7 +206,7 @@ read_state() {
 }
 
 write_state() {
-  printf 'uuid\t%s\nbssid\t%s\nexpires\t%s\n' "$1" "$2" "$3" >"$STATE_FILE.tmp" && mv "$STATE_FILE.tmp" "$STATE_FILE"
+  printf 'uuid\t%s\nbssid\t%s\nexpires\t%s\n' "$1" "$2" "$3" | replace_file "$STATE_FILE"
 }
 
 cancel_timer() {
@@ -340,7 +350,7 @@ print_stranded() {
 }
 
 cmd_pin() {
-  local bssid="" duration="" seconds="" device uuid ssid aps prev_bssid prev_band expires
+  local bssid="" duration="" seconds="" device uuid ssid aps prev_bssid prev_band expires relock="" old_bssid="" old_expires=""
 
   while (($#)); do
     case "$1" in
@@ -383,32 +393,52 @@ cmd_pin() {
     aps=$(list_aps "$device" "$ssid")
     awk -F'\t' -v b="$bssid" '$1 == b { found = 1 } END { exit !found }' <<<"$aps" ||
       die "$bssid is not an access point of this network in range"
-
-    scan_before_reconnect "$device"
-    # The AP's frequency already decides the band; a band pin left in place
-    # could only disagree with it, so it is cleared.
-    if ! apply_lock "$uuid" "$bssid" "" "$device"; then
-      apply_lock "$uuid" "$prev_bssid" "$prev_band" "$device" || true
-      die "could not connect to $bssid; restored the previous setting"
-    fi
+    relock=1
   fi
 
-  # A timed pin on another network is about to lose its timer; end it now, or
-  # that network would stay locked for good.
-  if read_state && [[ $state_uuid != "$uuid" ]]; then release_lock "$state_uuid" "$state_bssid" ||
-    echo "Warning: could not end the timed pin on another network." >&2; fi
+  # There is one record of a timed pin and one of a program's. End such a pin on
+  # another network before its record is replaced, or that network would stay
+  # locked for good. If it can't be ended, change nothing.
+  if read_state; then
+    if [[ $state_uuid == "$uuid" ]]; then
+      old_bssid=$state_bssid old_expires=$state_expires
+    else
+      release_lock "$state_uuid" "$state_bssid" || die "could not end the timed pin on another network"
+      clear_state
+    fi
+  fi
+  if read_app_state && [[ -n $app_bssid && $app_uuid != "$uuid" ]]; then
+    release_lock "$app_uuid" "$app_bssid" || die "could not end the pin on another network"
+  fi
 
-  # The user took over: a program's pin on this network is now theirs, and one
-  # on another network ends.
+  if [[ -n $relock ]]; then scan_before_reconnect "$device"; fi
+
+  # Saved before locking: a lock without its record would never end.
+  if [[ -n $seconds ]]; then
+    expires=$(($(date +%s) + seconds))
+    write_state "$uuid" "$bssid" "$expires" || die "could not save when the pin ends, so it was not made"
+  fi
+
+  # The AP's frequency already decides the band; a band pin left in place
+  # could only disagree with it, so it is cleared.
+  if [[ -n $relock ]] && ! apply_lock "$uuid" "$bssid" "" "$device"; then
+    if [[ -n $seconds && -z $old_expires ]]; then
+      rm -f "$STATE_FILE"
+    elif [[ -n $seconds ]] && ! write_state "$uuid" "$old_bssid" "$old_expires"; then
+      # The old pin can't get its record back, so it ends here.
+      if [[ $prev_bssid == "$old_bssid" ]]; then prev_bssid=""; fi
+    fi
+    apply_lock "$uuid" "$prev_bssid" "$prev_band" "$device" || true
+    die "could not connect to $bssid; restored the previous setting"
+  fi
+
+  # The user took over: a program's pin is now theirs. If this can't be saved,
+  # the pin ends with the program instead.
   if read_app_state && [[ -n $app_bssid ]]; then
-    if [[ $app_uuid != "$uuid" ]]; then release_lock "$app_uuid" "$app_bssid" ||
-      echo "Warning: could not end the pin on another network." >&2; fi
-    write_app_state "$app_name" "$uuid" ""
+    write_app_state "$app_name" "$uuid" "" || echo "Warning: could not save that the pin was made by hand." >&2
   fi
 
   if [[ -n $seconds ]]; then
-    expires=$(($(date +%s) + seconds))
-    write_state "$uuid" "$bssid" "$expires"
     schedule_timer "$expires"
   else
     clear_state
@@ -495,7 +525,7 @@ cmd_sync() {
   app=$(running_apps | head -n 1)
   if [[ -n $app ]] && profile_active "$state_uuid" &&
     [[ $(lower "$(profile_get "$state_uuid" 802-11-wireless.bssid)") == "$state_bssid" ]]; then
-    write_app_state "$app" "$state_uuid" "$state_bssid"
+    write_app_state "$app" "$state_uuid" "$state_bssid" || die "could not hand the pin to $app; will retry"
     rm -f "$STATE_FILE"
     return 0
   fi
@@ -546,10 +576,12 @@ cmd_watch() {
     bssid=$(current_bssid "$device" "$aps")
     valid_bssid "$bssid" || return 0
 
+    # Try the write before scanning: this runs again in seconds if it fails.
+    write_app_state "$app" "$uuid" "$bssid" && rm -f "$APP_STATE_FILE" || die "cannot write to $STATE_DIR"
     scan_before_reconnect "$device"
     [[ -n $(running_apps) ]] || return 0 # closed again meanwhile
     # Saved first, so an interruption can't leave a lock nobody ends.
-    write_app_state "$app" "$uuid" "$bssid"
+    write_app_state "$app" "$uuid" "$bssid" || die "could not save the pin, so it was not made"
     if apply_lock "$uuid" "$bssid" "$band" "$device"; then
       notify "Wi-Fi pinned" "$app is running: pinned to $(display_name "$bssid")."
     else
@@ -565,8 +597,8 @@ cmd_watch() {
   now=$(date +%s)
   # A program that restarts shouldn't cost two reconnects.
   if [[ ! $app_gone =~ ^[0-9]+$ ]]; then
-    write_app_state "$app_name" "$app_uuid" "$app_bssid" "$now"
-    app_gone=$now
+    # Without a record of when it went, the wait would never be over: end it now.
+    if write_app_state "$app_name" "$app_uuid" "$app_bssid" "$now"; then app_gone=$now; else app_gone=0; fi
   fi
   if ((now - app_gone < $(read_wait))); then
     echo held
@@ -615,7 +647,7 @@ cmd_app() {
   [[ -n $name && $name != "#"* && ${#name} -le 64 ]] || die "'$name' is not a program name"
 
   mkdir -p "$(dirname "$APPS_FILE")"
-  exec 8>"$APPS_FILE.lock"
+  exec 8<"$(dirname "$APPS_FILE")"
   flock -w 10 8 || die "the program list is locked"
   apps=$(cat "$APPS_FILE" 2>/dev/null)
   if [[ $action == add ]]; then
@@ -625,18 +657,17 @@ cmd_app() {
   else
     apps=$(name="$name" awk '{ line = $0; gsub(/^[ \t]+|[ \t]+$/, "", line) } tolower(line) != tolower(ENVIRON["name"])' <<<"$apps")
   fi
-  printf '%s' "${apps:+$apps$'\n'}" >"$APPS_FILE.tmp" && mv "$APPS_FILE.tmp" "$APPS_FILE"
+  printf '%s' "${apps:+$apps$'\n'}" | replace_file "$APPS_FILE" || die "could not save the program list"
 }
 
 cmd_wait() {
   [[ $# == 1 ]] || { usage; exit 1; }
   valid_wait "$1" || die "'$1' is not a number of seconds from 0 to 86400"
-  mkdir -p "$(dirname "$WAIT_FILE")"
-  echo "$((10#$1))" >"$WAIT_FILE.tmp" && mv "$WAIT_FILE.tmp" "$WAIT_FILE"
+  echo "$((10#$1))" | replace_file "$WAIT_FILE" || die "could not save the wait"
 }
 
 cmd_name() {
-  local bssid name tmp
+  local bssid name names
   (($# >= 1 && $# <= 2)) || { usage; exit 1; }
   bssid=$(lower "$1")
   name=${2:-}
@@ -644,17 +675,16 @@ cmd_name() {
   command -v jq >/dev/null || die "jq is required"
 
   mkdir -p "$(dirname "$NAMES_FILE")"
-  exec 8>"$NAMES_FILE.lock"
+  exec 8<"$(dirname "$NAMES_FILE")"
   flock -w 10 8 || die "names file is locked"
 
-  tmp=$(mktemp "$NAMES_FILE.XXXXXX") || die "cannot write $NAMES_FILE"
-  {
+  names=$({
     if [[ -s $NAMES_FILE ]]; then cat "$NAMES_FILE"; else echo '{}'; fi
   } | jq --arg b "$bssid" --arg n "$name" '
       (if type == "object" then . else {} end)
       | if ($n | gsub("^\\s+|\\s+$"; "")) == "" then del(.[$b]) else .[$b] = ($n | gsub("^\\s+|\\s+$"; "")) end
-    ' >"$tmp" || { rm -f "$tmp"; die "could not update $NAMES_FILE"; }
-  mv "$tmp" "$NAMES_FILE"
+    ') || die "could not update $NAMES_FILE"
+  printf '%s\n' "$names" | replace_file "$NAMES_FILE" || die "could not save $NAMES_FILE"
 }
 
 case "${1:-status}" in

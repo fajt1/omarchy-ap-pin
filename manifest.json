@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "fajt.ap-pin",
   "name": "Access Point Pin",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "author": "fajt",
   "license": "MIT",
   "description": "Pins Wi-Fi to one access point, to stop roaming and background scans",
